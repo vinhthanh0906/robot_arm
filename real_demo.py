@@ -1,170 +1,285 @@
 import cv2
 import numpy as np
-import time
-import cv2.aruco as aruco
+import torch
 from ultralytics import YOLO
-from robot_new_2 import RobotArm 
+import time
+import math
 
-# =============================================================================
-# 1. CẤU HÌNH HỆ THỐNG (GIẤY NGANG - LANDSCAPE)
-# =============================================================================
-PAPER_WIDTH_CM  = 29.7
-PAPER_HEIGHT_CM = 21.0
+# ================= ROBOT CONTROLLER =================
+from robot_new_2 import RobotArm
 
-# Vị trí Robot (Theo sơ đồ anh vẽ: Giữa chiều ngang, cách đáy 10cm)
-ROBOT_GLOBAL_X = PAPER_WIDTH_CM / 2.0   # 14.85 cm
-ROBOT_DIST_FROM_PAPER = 10.0
+# =====================================================
+# ===================== CONFIG ========================
+# =====================================================
 
-# [ĐÃ SỬA TÊN BIẾN]: ROBOT_GLOBAL_Z (Thay cho Y cũ) - Khoảng cách theo trục sâu
-ROBOT_GLOBAL_Z = PAPER_HEIGHT_CM + ROBOT_DIST_FROM_PAPER # 31.0 cm
+CAMERA_ID = 0
 
-# ID Aruco 4 góc (Trên-Trái, Trên-Phải, Dưới-Phải, Dưới-Trái)
-ID_TL, ID_TR, ID_BR, ID_BL = 0, 10, 100, 110 
+# ----- ArUco -----
+DICT_TYPE = cv2.aruco.DICT_4X4_1000
+ARUCO_WORLD_CM = {
+    0:   (1.0, 1.0),      # top-left
+    100: (28.7, 1.0),     # top-right
+    110: (28.7, 20.0),    # bottom-right
+    10:  (1.0, 20.0),     # bottom-left
+}
 
-Y_PICK = 2.5       # Độ cao gắp (cm) - Trục Y hướng lên trời
-Y_SAFE = 10.0      # Độ cao an toàn di chuyển
-GRIP_OPEN  = 30
-GRIP_CLOSE = 68
+# ----- Robot Parameters -----
+BOX_DEPTH         = 6.0
+HOVER_HEIGHT      = 12.0       
+PRE_GRAB_HEIGHT   = 6.5        
+GRAB_HEIGHT       = 2.0        # Hạ sát xuống
+LIFT_HEIGHT       = 10.0       
 
-# =============================================================================
-# 2. KHỞI TẠO
-# =============================================================================
-print("[INIT] Đang khởi tạo hệ thống...")
+HOME_BASE     = 10
+HOME_SHOULDER = 60
+HOME_ELBOW    = 106
 
-# Robot
-try:
-    robot = RobotArm(port="COM9", baudrate=9600) 
-except:
-    robot = None
+GRIP_OPEN    = 35
+GRIP_CLOSE   = 80              
+STEPS_SMOOTH = 12              
 
-# Model YOLO
-try:
-    model = YOLO("best_1.pt")
-except:
-    print("[ERROR] Thiếu file 'best_1.pt'")
-    exit()
+# ----- YOLO -----
+MODEL_PATH = r"D:\Personal\DENSO_Project\project\DENSO\best_1.pt"
+CONF_THRES    = 0.40
+CONF_TRIGGER  = 0.65
+STABLE_FRAMES = 7
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
-# Camera
-cap = cv2.VideoCapture(0) # Đổi thành 1 nếu dùng Cam rời
-cap.set(3, 640)
-cap.set(4, 480)
+# =====================================================
+# ===================== UTILS =========================
+# =====================================================
+def sort_rectangle_points(pts):
+    pts = np.array(pts)
+    s = pts.sum(axis=1)
+    diff = np.diff(pts, axis=1)
+    tl = pts[np.argmin(s)]
+    br = pts[np.argmax(s)]
+    tr = pts[np.argmin(diff)]
+    bl = pts[np.argmax(diff)]
+    return np.array([tl, tr, br, bl], dtype=np.int32)
 
-# Aruco (Hỗ trợ mọi phiên bản OpenCV)
-aruco_dict = aruco.getPredefinedDictionary(aruco.DICT_4X4_250)
-try:
-    aruco_params = aruco.DetectorParameters()
-except AttributeError:
-    aruco_params = aruco.DetectorParameters_create()
+def compute_homography(aruco_centers, world_map):
+    img_pts, world_pts = [], []
+    for mid, (X_cm, Z_cm) in world_map.items():
+        if mid not in aruco_centers: return None
+        cx, cy = aruco_centers[mid]
+        img_pts.append([cx, cy])
+        world_pts.append([X_cm, Z_cm])
+    return cv2.findHomography(np.array(img_pts), np.array(world_pts))[0]
 
-last_action_time = 0
-COOLDOWN_TIME = 5.0 
+def pixel_to_world(H, x_px, y_px):
+    pt = np.array([[[x_px, y_px]]], dtype=np.float32)
+    out = cv2.perspectiveTransform(pt, H)[0][0]
+    return float(out[0]), float(out[1])
 
-# =============================================================================
-# 3. HÀM XỬ LÝ
-# =============================================================================
-def get_perspective_transform(frame, corners, ids):
-    if ids is None: return None, None
-    centers = {}
-    for i, m_id in enumerate(ids):
-        c = corners[i][0]
-        cx = int((c[0][0] + c[2][0]) / 2)
-        cy = int((c[0][1] + c[2][1]) / 2)
-        centers[m_id[0]] = (cx, cy)
+# =====================================================
+# ============== MOTION PRIMITIVES ====================
+# =====================================================
+class PickAndPlaceRobot(RobotArm):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.cur_b = HOME_BASE
+        self.cur_s = HOME_SHOULDER
+        self.cur_e = HOME_ELBOW
+        self.home()
 
-    if all(k in centers for k in [ID_TL, ID_TR, ID_BR, ID_BL]):
-        src = np.array([centers[ID_TL], centers[ID_TR], centers[ID_BR], centers[ID_BL]], dtype="float32")
-        SCALE = 20 # 1cm = 20px
-        w_px = int(PAPER_WIDTH_CM * SCALE)
-        h_px = int(PAPER_HEIGHT_CM * SCALE)
-        dst = np.array([[0,0], [w_px,0], [w_px,h_px], [0,h_px]], dtype="float32")
-        M = cv2.getPerspectiveTransform(src, dst)
-        return M, SCALE
-    return None, None
+    def home(self):
+        self.move_to_angles(HOME_BASE, HOME_SHOULDER, HOME_ELBOW, GRIP_CLOSE, steps=STEPS_SMOOTH*2)
 
-# =============================================================================
-# 4. VÒNG LẶP CHÍNH
-# =============================================================================
-print("[READY] Đưa giấy A4 vào camera...")
+    def move_to_angles(self, b, s, e, g, steps=STEPS_SMOOTH):
+        if steps <= 1:
+            self.send_cmd(b, s, e, g)
+            self.cur_b, self.cur_s, self.cur_e = b, s, e
+            return
+        diff_b = (b - self.cur_b) / steps
+        diff_s = (s - self.cur_s) / steps
+        diff_e = (e - self.cur_e) / steps
+        for i in range(1, steps + 1):
+            self.send_cmd(self.cur_b + diff_b * i, self.cur_s + diff_s * i, self.cur_e + diff_e * i, g)
+            time.sleep(0.02)
+        self.cur_b, self.cur_s, self.cur_e = b, s, e
 
-while True:
-    ret, frame = cap.read()
-    if not ret: break
+    def orient_base_to(self, x_robot, y_robot):
+        pass 
 
-    # 1. Tìm Aruco
-    corners, ids, _ = aruco.detectMarkers(frame, aruco_dict, parameters=aruco_params)
-    M, px_per_cm = get_perspective_transform(frame, corners, ids)
-    
-    if M is not None:
-        cv2.putText(frame, "A4 LOCKED", (20, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+    def approach_and_pick(self, x, y, z_table):
+        print(f"[PICK] Gắp tại X={x:.1f} Z={y:.1f}")
+        # B1: Hover
+        self.move_to(x, y, HOVER_HEIGHT, g=GRIP_OPEN, steps=STEPS_SMOOTH * 2) 
+        time.sleep(0.3)
+        # B2: Pre-grab
+        self.move_to(x, y, PRE_GRAB_HEIGHT, g=GRIP_OPEN, steps=STEPS_SMOOTH)
+        time.sleep(0.2)
+        # B3: Grab
+        self.move_to(x, y, GRAB_HEIGHT, g=GRIP_OPEN, steps=STEPS_SMOOTH)
+        time.sleep(0.3)
+        # B4: Close
+        self.send_cmd(self.cur_b, self.cur_s, self.cur_e, GRIP_CLOSE)
+        time.sleep(0.6)
+        # B5: Lift
+        self.move_to(x, y, LIFT_HEIGHT, g=GRIP_CLOSE, steps=STEPS_SMOOTH)
+        time.sleep(0.3)
+
+    def place_at(self, x, y):
+        print(f"[PLACE] Trả về X={x:.1f} Y={y:.1f}")
         
-        # 2. Tìm vật (YOLO)
-        results = model(frame, verbose=False, stream=True)
-        for result in results:
-            boxes = result.boxes
-            for box in boxes:
-                x1, y1, x2, y2 = box.xyxy[0].cpu().numpy()
-                conf = box.conf[0]
-                
-                if conf > 0.6:
-                    cv2.rectangle(frame, (int(x1), int(y1)), (int(x2), int(y2)), (0, 255, 255), 2)
-                    
-                    # 3. Tính tọa độ CM trên giấy
-                    cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
-                    pt = cv2.perspectiveTransform(np.array([[[cx, cy]]], dtype="float32"), M)
+        # 1. Di chuyển đến phía trên
+        self.move_to(x, y, HOVER_HEIGHT, g=GRIP_CLOSE, steps=STEPS_SMOOTH)
+        
+        # 2. Hạ thấp xuống (vẫn đóng kẹp)
+        self.move_to(x, y, PRE_GRAB_HEIGHT, g=GRIP_CLOSE, steps=STEPS_SMOOTH)
+        
+        # 3. Hạ xuống sát mặt bàn (vẫn đóng kẹp) - ĐÃ HẠ THẤP
+        self.move_to(x, y, GRAB_HEIGHT, g=GRIP_CLOSE, steps=STEPS_SMOOTH)
+        
+        # --- [YÊU CẦU]: GIỮ NGUYÊN 2 GIÂY TRƯỚC KHI THẢ ---
+        print(">>> ĐANG GIỮ VẬT... (2s)")
+        time.sleep(2.0)
 
-                    obj_x_paper = pt[0][0][0] / px_per_cm
-                    obj_z_paper = pt[0][0][1] / px_per_cm # Trục dọc trên giấy là Z (Sâu)
-                    
-                    # 4. Tính tọa độ Robot
-                    # Robot nằm giữa chiều ngang -> X = 0
-                    target_x = obj_x_paper - ROBOT_GLOBAL_X
-                    
-                    # Công thức: Tổng khoảng cách từ Robot đến đỉnh giấy - Vị trí Z trên giấy
-                    target_z = ROBOT_GLOBAL_Z - obj_z_paper
-                    
-                    # Hiển thị đúng hệ trục anh muốn: X (Ngang), Z (Sâu)
-                    info = f"X:{target_x:.1f} Z:{target_z:.1f}"
-                    cv2.putText(frame, info, (int(x1), int(y1)-10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0,0,255), 2)
+        # 4. Mở kẹp (Thả vật)
+        self.send_cmd(self.cur_b, self.cur_s, self.cur_e, GRIP_OPEN)
+        time.sleep(0.5) 
 
-                    # 5. Gửi lệnh Robot (Mapping sang Driver)
-                    if (time.time() - last_action_time > COOLDOWN_TIME):
-                        # Log ra màn hình đúng hệ tọa độ anh muốn (Y là chiều cao)
-                        print(f"\n[ACTION] Gắp tại: X={target_x:.1f}, Z={target_z:.1f}, Y_Height={Y_PICK}")
-                        
-                        if robot:
-                            # --- MAPPING QUAN TRỌNG ---
-                            # Hàm move_to trong driver nhận (x, reach, height)
-                            # Chúng ta truyền: (target_x, target_z, Y_SAFE)
-                            
-                            # B1: Đến vị trí chờ (steps=20: Tốc độ vừa)
-                            robot.move_to(target_x, target_z, Y_SAFE, GRIP_OPEN, steps=20)
-                            time.sleep(1.0)
-                            
-                            # B2: Hạ trục Y xuống (steps=50: Rất chậm & chuẩn)
-                            print("... Ha truc Y xuong ...")
-                            robot.move_to(target_x, target_z, Y_PICK, GRIP_OPEN, steps=50)
-                            time.sleep(1.0)
-                            
-                            # B3: Đóng kẹp (steps=10: Nhanh)
-                            robot.move_to(target_x, target_z, Y_PICK, GRIP_CLOSE, steps=10)
-                            time.sleep(0.5)
-                            
-                            # B4: Nhấc trục Y lên (steps=40: Chậm để không rơi)
-                            print("... Nhac truc Y len ...")
-                            robot.move_to(target_x, target_z, Y_SAFE, GRIP_CLOSE, steps=40)
-                            time.sleep(1.0)
-                            
-                            # B5: Về nhà (Về vị trí chờ an toàn)
-                            print("... Ve nha ...")
-                            robot.send_cmd(90, 90, 45, GRIP_CLOSE)
-                        
-                        last_action_time = time.time()
-    else:
-        cv2.putText(frame, "Tim 4 ma Aruco...", (20, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+        # 5. Nhấc lên
+        self.move_to(x, y, HOVER_HEIGHT, g=GRIP_OPEN, steps=STEPS_SMOOTH)
+        print("[DONE] Đã trả vật.")
 
-    cv2.imshow("Robot Vision", frame)
-    if cv2.waitKey(1) == ord('q'): break
+# =====================================================
+# ===================== MAIN ==========================
+# =====================================================
 
-cap.release()
-cv2.destroyAllWindows()
-if robot: robot.close()
+def main():
+    cap = cv2.VideoCapture(CAMERA_ID)
+    if not cap.isOpened(): raise RuntimeError("❌ Cannot open camera")
+    
+    aruco_dict = cv2.aruco.getPredefinedDictionary(DICT_TYPE)
+    aruco_params = cv2.aruco.DetectorParameters()
+    detector = cv2.aruco.ArucoDetector(aruco_dict, aruco_params)
+
+    print("[INFO] Loading YOLO...")
+    model = YOLO(MODEL_PATH)
+    model.to(DEVICE)
+    print(f"[INFO] YOLO on {DEVICE}")
+    print("[INFO] Connecting robot...")
+    robot = PickAndPlaceRobot()          
+    
+    H = None
+    stable_count = 0
+    last_pos = None
+    
+    # Biến lưu tọa độ cố định
+    locked_coords = None 
+
+    print("[INFO] Press 'q' to quit | 'r' to UNLOCK coords and search again")
+
+    while True:
+        # Nếu đã có tọa độ khóa, KHÔNG cần đọc camera để xử lý ảnh
+        if locked_coords is not None:
+            # --- CHẾ ĐỘ VÒNG LẶP VĨNH VIỄN ---
+            Xr, Zr = locked_coords
+            
+            print("\n" + "∞"*30)
+            print(f"♻️ LOOP MODE: X={Xr:.1f} Z={Zr:.1f}")
+            print("∞"*30)
+            
+            # 1. Gắp
+            robot.approach_and_pick(Xr, Zr, z_table=Zr + BOX_DEPTH/2)
+            robot.home()
+            
+            # 2. Trả về đúng chỗ cũ & Đợi 2s (Logic trong hàm place_at)
+            robot.place_at(Xr, Zr)
+            robot.home()
+            
+            # Kiểm tra xem người dùng có muốn thoát/reset trong lúc robot chạy không
+            # (Lưu ý: Camera sẽ bị đứng hình trong lúc robot chạy vì code này đơn luồng)
+            k = cv2.waitKey(100) & 0xFF
+            if k == ord('q'): break
+            if k == ord('r'): 
+                locked_coords = None
+                print("[RESET] Đã xóa tọa độ cũ. Quét tìm vật mới...")
+                robot.home()
+            
+            continue # Quay lại đầu vòng lặp while ngay lập tức
+
+        # =================================================================
+        # CHỈ CHẠY PHẦN DƯỚI NÀY KHI CHƯA CÓ TỌA ĐỘ (Cần tìm vật)
+        # =================================================================
+        ret, frame = cap.read()
+        if not ret: break
+
+        overlay = frame.copy()
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        corners, ids, _ = detector.detectMarkers(gray)
+        aruco_centers = {}
+        if ids is not None:
+            for i, mid in enumerate(ids.flatten()):
+                pts = corners[i][0]
+                cx, cy = int(pts[:,0].mean()), int(pts[:,1].mean())
+                aruco_centers[mid] = (cx, cy)
+
+        if all(mid in aruco_centers for mid in ARUCO_WORLD_CM):
+            rect_pts = sort_rectangle_points([aruco_centers[mid] for mid in ARUCO_WORLD_CM])
+            cv2.polylines(frame, [rect_pts], True, (0,200,0), 2)
+            H_new = compute_homography(aruco_centers, ARUCO_WORLD_CM)
+            if H_new is not None: H = H_new
+
+        if H is not None:
+            mask = np.zeros(frame.shape[:2], np.uint8)
+            cv2.fillPoly(mask, [rect_pts], 255)
+            masked = cv2.bitwise_and(frame, frame, mask=mask)
+            results = model(masked, conf=CONF_THRES, device=DEVICE, verbose=False)
+
+            for r in results:
+                for box in r.boxes:
+                    x1,y1,x2,y2 = map(int, box.xyxy[0])
+                    conf = float(box.conf)
+                    cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+                    Xw, Zw = pixel_to_world(H, cx, cy)
+                    Xr = Xw 
+                    Zr = Zw - BOX_DEPTH / 2 + 1.2
+
+                    cv2.rectangle(frame, (x1,y1), (x2,y2), (0,0,255), 2)
+                    cv2.putText(frame, f"X={Xr:.1f} Z={Zr:.1f}", (x1, y2+20),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255,255,255), 2)
+
+                    if conf >= CONF_TRIGGER:
+                        if last_pos and abs(Xr - last_pos[0]) < 0.6 and abs(Zr - last_pos[1]) < 0.6:
+                            stable_count += 1
+                        else:
+                            stable_count = 1
+                            last_pos = (Xr, Zr)
+
+                        cv2.putText(frame, f"Stable {stable_count}/{STABLE_FRAMES}",
+                                    (x1, y1-10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0,255,255), 2)
+
+                        if stable_count >= STABLE_FRAMES:
+                            # --- CHỐT TỌA ĐỘ VÀO BIẾN KHÓA ---
+                            locked_coords = (Xr, Zr)
+                            
+                            # Chụp ảnh 1 lần duy nhất
+                            try:
+                                cv2.imwrite(f"snapshot_{time.strftime('%H%M%S')}.jpg", frame)
+                            except: pass
+
+                            print("\n" + "="*60)
+                            print(f"✅ ĐÃ KHÓA TỌA ĐỘ: X={Xr:.1f} Z={Zr:.1f}")
+                            print("➡️ CHUYỂN SANG CHẾ ĐỘ VÒNG LẶP (LOOP MODE)")
+                            print("="*60)
+                            
+                            # Không set has_picked = True nữa, mà dùng locked_coords để điều hướng
+
+        cv2.imshow("Vision Pipeline", frame)
+        key = cv2.waitKey(1) & 0xFF
+        if key == ord('q'): break
+        if key == ord('r'): # Reset thủ công nếu muốn
+            stable_count = 0
+            last_pos = None
+            locked_coords = None
+            print("[RESET] Manual reset.")
+
+    cap.release()
+    cv2.destroyAllWindows()
+    robot.close()
+
+if __name__ == "__main__":
+    main()

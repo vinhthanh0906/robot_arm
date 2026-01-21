@@ -24,7 +24,7 @@ void setup() {
   // --- SỬA LỖI NGỬA TAY TẠI ĐÂY (SETUP) ---
   // Thay vì 90 hay 10, ta dùng công thức đảo chiều ngay từ đầu
   
-  moveServo(CH_BASE,     50); // Tăng dần -> Sang phải
+  moveServo(CH_BASE,     5); // Tăng dần -> Sang phải
   moveServo(CH_SHOULDER, 50); // Tăng dần -> ngửa lên ( vùng hoạt động hợp lý 0 -> 60)
   moveServo(CH_ELBOW,   20);  // Tăng dần -> cụp xuống ( vùng hoạt động hợp lý 0 -> 60)
   moveServo(CH_GRIPPER,  80); // 85 - khép lại && 30 - mở ra hết cỡ
