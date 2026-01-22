@@ -7,6 +7,8 @@ import math
 
 # ================= ROBOT CONTROLLER =================
 from robot_new_2 import RobotArm
+# [MỚI] Import trình mô phỏng
+from similator import visualize_once
 
 # =====================================================
 # ===================== CONFIG ========================
@@ -132,7 +134,6 @@ class PickAndPlaceRobot(RobotArm):
         # 3. Hạ xuống sát mặt bàn (vẫn đóng kẹp) - ĐÃ HẠ THẤP
         self.move_to(x, y, GRAB_HEIGHT, g=GRIP_CLOSE, steps=STEPS_SMOOTH)
         
-        # --- [YÊU CẦU]: GIỮ NGUYÊN 2 GIÂY TRƯỚC KHI THẢ ---
         print(">>> ĐANG GIỮ VẬT... (2s)")
         time.sleep(2.0)
 
@@ -189,6 +190,10 @@ def main():
             # 2. Trả về đúng chỗ cũ & Đợi 2s (Logic trong hàm place_at)
             robot.place_at(Xr, Zr)
             robot.home()
+
+            # [MỚI] 3. MỞ BẢNG MÔ PHỎNG (Sẽ dừng robot cho đến khi bạn tắt bảng)
+            print(">>> Đang mở bảng mô phỏng... (Tắt bảng để robot chạy tiếp)")
+            visualize_once(Xr, Zr)
             
             # Kiểm tra xem người dùng có muốn thoát/reset trong lúc robot chạy không
             # (Lưu ý: Camera sẽ bị đứng hình trong lúc robot chạy vì code này đơn luồng)
