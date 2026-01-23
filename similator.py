@@ -72,7 +72,10 @@ def calculate_ik_strict(x_target, z_target):
         j2_r = j1_r + L2 * math.cos(angle_l2)
         j2_h = j1_h + L2 * math.sin(angle_l2)
         
-        return True, "HOP LE", [(0, BASE_HEIGHT), (j1_r, j1_h), (j2_r, j2_h), d_horizontal, theta1_deg, theta2_deg, arduino_msg]
+        joint_coords = [(0, BASE_HEIGHT), (j1_r, j1_h), (j2_r, j2_h)]
+    
+        # Trả về theo đúng thứ tự
+        return True, "HOP LE", joint_coords, d_horizontal, theta1_deg, theta2_deg, arduino_msg  
         
     except Exception as e:
         return False, "Loi Toan Hoc", None
