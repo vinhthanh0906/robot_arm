@@ -5,51 +5,47 @@ from ultralytics import YOLO
 import time
 import math
 
-# ================= ROBOT CONTROLLER =================
 from robot_new_2 import RobotArm
-# [MỚI] Import trình mô phỏng
-from similator import visualize_once
 
-# =====================================================
 # ===================== CONFIG ========================
-# =====================================================
-
 CAMERA_ID = 0
 
-# ----- ArUco -----
 DICT_TYPE = cv2.aruco.DICT_4X4_1000
 ARUCO_WORLD_CM = {
-    0:   (1.0, 1.0),      # top-left
-    100: (28.7, 1.0),     # top-right
-    110: (28.7, 20.0),    # bottom-right
-    10:  (1.0, 20.0),     # bottom-left
+    0:   (0.0, 0.0),      
+    100: (23.0, 0.0),     
+    110: (23.0, 17.0),    
+    10:  (0, 17.0),     
 }
 
 # ----- Robot Parameters -----
 BOX_DEPTH         = 6.0
 HOVER_HEIGHT      = 12.0       
 PRE_GRAB_HEIGHT   = 6.5        
-GRAB_HEIGHT       = 2.0        # Hạ sát xuống
+GRAB_HEIGHT       = 1.0        
 LIFT_HEIGHT       = 10.0       
 
-HOME_BASE     = 10
-HOME_SHOULDER = 60
-HOME_ELBOW    = 106
+# Tọa độ đặt vật sang bên phải (Dựa trên Training Data: X=15, Z=6 -> Base ~41 độ)
+PLACE_RIGHT_X     = 25.0
+PLACE_RIGHT_Z     = 6.0
 
-GRIP_OPEN    = 35
-GRIP_CLOSE   = 80              
-STEPS_SMOOTH = 12              
+# Vị trí Home (Degrees)
+HOME_BASE     = 53    
+HOME_SHOULDER = 90    
+HOME_ELBOW    = 0     
 
-# ----- YOLO -----
+# Kẹp 
+GRIP_OPEN    = 10
+GRIP_CLOSE   = 55              
+STEPS_SMOOTH = 20              
+
 MODEL_PATH = r"D:\Personal\DENSO_Project\project\DENSO\best_1.pt"
 CONF_THRES    = 0.40
 CONF_TRIGGER  = 0.65
 STABLE_FRAMES = 7
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
-# =====================================================
 # ===================== UTILS =========================
-# =====================================================
 def sort_rectangle_points(pts):
     pts = np.array(pts)
     s = pts.sum(axis=1)
@@ -74,19 +70,21 @@ def pixel_to_world(H, x_px, y_px):
     out = cv2.perspectiveTransform(pt, H)[0][0]
     return float(out[0]), float(out[1])
 
-# =====================================================
-# ============== MOTION PRIMITIVES ====================
-# =====================================================
+# ===================== CONTROL =======================
+# ===================== CONTROL =======================
 class PickAndPlaceRobot(RobotArm):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.cur_b = HOME_BASE
         self.cur_s = HOME_SHOULDER
         self.cur_e = HOME_ELBOW
-        self.home()
+        # 1. Vị trí cánh tay ban đầu (mở tay)
+        self.home(GRIP_OPEN)
 
-    def home(self):
-        self.move_to_angles(HOME_BASE, HOME_SHOULDER, HOME_ELBOW, GRIP_CLOSE, steps=STEPS_SMOOTH*2)
+    def home(self, grip):
+        print(f"[ROBOT] Về Home (Grip: {grip})")
+        # Về Home: Base 53, Shoulder 90 (dựng đứng), Elbow 0
+        self.move_to_angles(HOME_BASE, HOME_SHOULDER, HOME_ELBOW, grip, steps=STEPS_SMOOTH)
 
     def move_to_angles(self, b, s, e, g, steps=STEPS_SMOOTH):
         if steps <= 1:
@@ -101,54 +99,198 @@ class PickAndPlaceRobot(RobotArm):
             time.sleep(0.02)
         self.cur_b, self.cur_s, self.cur_e = b, s, e
 
-    def orient_base_to(self, x_robot, y_robot):
-        pass 
-
     def approach_and_pick(self, x, y, z_table):
-        print(f"[PICK] Gắp tại X={x:.1f} Z={y:.1f}")
-        # B1: Hover
-        self.move_to(x, y, HOVER_HEIGHT, g=GRIP_OPEN, steps=STEPS_SMOOTH * 2) 
-        time.sleep(0.3)
-        # B2: Pre-grab
-        self.move_to(x, y, PRE_GRAB_HEIGHT, g=GRIP_OPEN, steps=STEPS_SMOOTH)
+        """Di chuyển đến vật, gắp và nhấc lên cao"""
+        print(f"[PICK] Di chuyển đến X={x:.1f} Z={y:.1f}")
+        
+        # 1. Hover (Tiếp cận trên cao)
+        self.move_to(x, y, HOVER_HEIGHT, g=GRIP_OPEN, steps=STEPS_SMOOTH) 
         time.sleep(0.2)
-        # B3: Grab
+        
+        # 2. Hạ xuống vị trí gắp
         self.move_to(x, y, GRAB_HEIGHT, g=GRIP_OPEN, steps=STEPS_SMOOTH)
         time.sleep(0.3)
-        # B4: Close
+        
+        # 3. Kẹp vật
+        print("[PICK] Kẹp vật")
         self.send_cmd(self.cur_b, self.cur_s, self.cur_e, GRIP_CLOSE)
-        time.sleep(0.6)
-        # B5: Lift
+        time.sleep(0.8) # Đợi kẹp chặt
+        
+        # 4. Nhấc lên (LIFT_HEIGHT) để tránh va chạm khi thu về
+        print("[PICK] Nhấc vật lên")
         self.move_to(x, y, LIFT_HEIGHT, g=GRIP_CLOSE, steps=STEPS_SMOOTH)
         time.sleep(0.3)
 
-    def place_at(self, x, y):
-        print(f"[PLACE] Trả về X={x:.1f} Y={y:.1f}")
+    def place_sequence_fixed_angle(self):
+        """
+        Chu trình: Home -> Xoay Base 15 -> Hạ xuống -> Thả -> Về Home
+        """
+        # --- CẤU HÌNH GÓC THẢ VẬT ---
+        TARGET_BASE   = 0  # Góc quay sang phải
+        DROP_SHOULDER = 70  # Hạ vai xuống (Góc càng nhỏ càng thấp)
+        DROP_ELBOW    = 40  # Duỗi khuỷu ra (Chỉnh số này nếu bị đập bàn hoặc quá cao)
         
-        # 1. Di chuyển đến phía trên
-        self.move_to(x, y, HOVER_HEIGHT, g=GRIP_CLOSE, steps=STEPS_SMOOTH)
-        
-        # 2. Hạ thấp xuống (vẫn đóng kẹp)
-        self.move_to(x, y, PRE_GRAB_HEIGHT, g=GRIP_CLOSE, steps=STEPS_SMOOTH)
-        
-        # 3. Hạ xuống sát mặt bàn (vẫn đóng kẹp) - ĐÃ HẠ THẤP
-        self.move_to(x, y, GRAB_HEIGHT, g=GRIP_CLOSE, steps=STEPS_SMOOTH)
-        
-        print(">>> ĐANG GIỮ VẬT... (2s)")
-        time.sleep(2.0)
+        print(f"[PLACE] Bắt đầu chu trình thả tại góc Base={TARGET_BASE}")
 
-        # 4. Mở kẹp (Thả vật)
+        # 1. Thu về Home (Vẫn kẹp chặt vật)
+        self.home(GRIP_CLOSE)
+        time.sleep(0.5)
+
+        # 2. Xoay Base sang 15 độ (Vai vẫn dựng đứng 90 để an toàn)
+        self.move_to_angles(TARGET_BASE, HOME_SHOULDER, HOME_ELBOW, GRIP_CLOSE, steps=STEPS_SMOOTH)
+        time.sleep(0.5)
+
+        # 3. Hạ cánh tay xuống vị trí thả
+        # B: 15, S: 45, E: 40
+        self.move_to_angles(TARGET_BASE, DROP_SHOULDER, DROP_ELBOW, GRIP_CLOSE, steps=STEPS_SMOOTH)
+        time.sleep(0.5)
+        
+        # 4. Mở tay (Thả vật)
+        print("[PLACE] Thả vật")
         self.send_cmd(self.cur_b, self.cur_s, self.cur_e, GRIP_OPEN)
         time.sleep(0.5) 
+        
+        # 5. Nhấc tay lên lại tư thế dựng đứng (để tránh va quẹt khi quay về)
+        # B: 15, S: 90, E: 0
+        self.move_to_angles(TARGET_BASE, HOME_SHOULDER, HOME_ELBOW, GRIP_OPEN, steps=STEPS_SMOOTH)
+        time.sleep(0.3)
 
-        # 5. Nhấc lên
-        self.move_to(x, y, HOVER_HEIGHT, g=GRIP_OPEN, steps=STEPS_SMOOTH)
-        print("[DONE] Đã trả vật.")
+        # 6. Quay lại Home Init (Kết thúc chu trình)
+        self.home(GRIP_OPEN)
+        print("[DONE] Đã về Home")
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.cur_b = HOME_BASE
+        self.cur_s = HOME_SHOULDER
+        self.cur_e = HOME_ELBOW
+        # 1. Vị trí cánh tay ban đầu (mở tay)
+        self.home(GRIP_OPEN)
 
-# =====================================================
+    def home(self, grip):
+        print(f"[ROBOT] Về Home (Grip: {grip})")
+        self.move_to_angles(HOME_BASE, HOME_SHOULDER, HOME_ELBOW, grip, steps=STEPS_SMOOTH)
+
+    def move_to_angles(self, b, s, e, g, steps=STEPS_SMOOTH):
+        if steps <= 1:
+            self.send_cmd(b, s, e, g)
+            self.cur_b, self.cur_s, self.cur_e = b, s, e
+            return
+        diff_b = (b - self.cur_b) / steps
+        diff_s = (s - self.cur_s) / steps
+        diff_e = (e - self.cur_e) / steps
+        for i in range(1, steps + 1):
+            self.send_cmd(self.cur_b + diff_b * i, self.cur_s + diff_s * i, self.cur_e + diff_e * i, g)
+            time.sleep(0.02)
+        self.cur_b, self.cur_s, self.cur_e = b, s, e
+
+    def approach_and_pick(self, x, y, z_table):
+        # 3. Di chuyển đến vật phẩm (mở tay) - Hover -> Hạ thấp
+        print(f"[PICK] Di chuyển đến X={x:.1f} Z={y:.1f}")
+        self.move_to(x, y, HOVER_HEIGHT, g=GRIP_OPEN, steps=STEPS_SMOOTH) 
+        time.sleep(0.2)
+        
+        self.move_to(x, y, GRAB_HEIGHT, g=GRIP_OPEN, steps=STEPS_SMOOTH)
+        time.sleep(0.3)
+        
+        # 4. Kẹp tay
+        print("[PICK] Kẹp vật")
+        self.send_cmd(self.cur_b, self.cur_s, self.cur_e, GRIP_CLOSE)
+        time.sleep(0.8)
+        
+        # Nhấc lên (An toàn)
+        self.move_to(x, y, LIFT_HEIGHT, g=GRIP_CLOSE, steps=STEPS_SMOOTH)
+        time.sleep(0.3)
+
+    def place_to_right(self):
+        # --- CẤU HÌNH GÓC THẢ VẬT ---
+        TARGET_BASE = 15    # Góc Base mong muốn
+        DROP_SHOULDER = 25  # Góc Vai khi hạ xuống (Bạn có thể chỉnh số này để vươn xa/gần)
+        DROP_ELBOW = 50     # Góc Khuỷu khi hạ xuống (Bạn có thể chỉnh số này để cao/thấp)
+        
+        print(f"[PLACE] Xoay Base về góc {TARGET_BASE} độ")
+
+        # 1. Xoay Base về 15 độ (Giữ Vai và Khuỷu ở vị trí cao an toàn như Home)
+        # HOME_SHOULDER=90, HOME_ELBOW=0 là tư thế dựng đứng tay
+        self.move_to_angles(TARGET_BASE, HOME_SHOULDER, HOME_ELBOW, GRIP_CLOSE, steps=STEPS_SMOOTH)
+        time.sleep(0.3)
+
+        # 2. Hạ tay xuống vị trí thả (Dùng góc cố định vì không dùng tọa độ)
+        self.move_to_angles(TARGET_BASE, DROP_SHOULDER, DROP_ELBOW, GRIP_CLOSE, steps=STEPS_SMOOTH)
+        time.sleep(0.5)
+
+        # 3. Mở tay (Thả vật)
+        print("[PLACE] Thả vật")
+        self.send_cmd(TARGET_BASE, DROP_SHOULDER, DROP_ELBOW, GRIP_OPEN)
+        time.sleep(0.5)
+
+        # 4. Nhấc tay lên lại (Về tư thế an toàn)
+        self.move_to_angles(TARGET_BASE, HOME_SHOULDER, HOME_ELBOW, GRIP_OPEN, steps=STEPS_SMOOTH)
+        time.sleep(0.3)
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.cur_b = HOME_BASE
+        self.cur_s = HOME_SHOULDER
+        self.cur_e = HOME_ELBOW
+        # 1. Vị trí cánh tay ban đầu (mở tay)
+        self.home(GRIP_OPEN)
+
+    def home(self, grip):
+        print(f"[ROBOT] Về Home (Grip: {grip})")
+        self.move_to_angles(HOME_BASE, HOME_SHOULDER, HOME_ELBOW, grip, steps=STEPS_SMOOTH)
+
+    def move_to_angles(self, b, s, e, g, steps=STEPS_SMOOTH):
+        if steps <= 1:
+            self.send_cmd(b, s, e, g)
+            self.cur_b, self.cur_s, self.cur_e = b, s, e
+            return
+        diff_b = (b - self.cur_b) / steps
+        diff_s = (s - self.cur_s) / steps
+        diff_e = (e - self.cur_e) / steps
+        for i in range(1, steps + 1):
+            self.send_cmd(self.cur_b + diff_b * i, self.cur_s + diff_s * i, self.cur_e + diff_e * i, g)
+            time.sleep(0.02)
+        self.cur_b, self.cur_s, self.cur_e = b, s, e
+
+    def approach_and_pick(self, x, y, z_table):
+        # 3. Di chuyển đến vật phẩm (mở tay) - Hover -> Hạ thấp
+        print(f"[PICK] Di chuyển đến X={x:.1f} Z={y:.1f}")
+        self.move_to(x, y, HOVER_HEIGHT, g=GRIP_OPEN, steps=STEPS_SMOOTH) 
+        time.sleep(0.2)
+        
+        self.move_to(x, y, GRAB_HEIGHT, g=GRIP_OPEN, steps=STEPS_SMOOTH)
+        time.sleep(0.3)
+        
+        # 4. Kẹp tay
+        print("[PICK] Kẹp vật")
+        self.send_cmd(self.cur_b, self.cur_s, self.cur_e, GRIP_CLOSE)
+        time.sleep(0.8)
+        
+        # Nhấc lên (An toàn)
+        self.home(GRIP_CLOSE)
+        time.sleep(0.3)
+
+    def place_to_right(self):
+        # 5. Quay sang bên phải và đặt xuống (kẹp tay)
+
+        print(f"[PLACE] Quay phải đến X={PLACE_RIGHT_X} Z={PLACE_RIGHT_Z}")
+        
+        # Di chuyển sang phải ở độ cao an toàn (Hover)
+        self.move_to(PLACE_RIGHT_X, PLACE_RIGHT_Z, HOVER_HEIGHT, g=GRIP_CLOSE, steps=STEPS_SMOOTH)
+        time.sleep(0.2)
+        
+        # Hạ xuống
+        self.move_to(PLACE_RIGHT_X, PLACE_RIGHT_Z, GRAB_HEIGHT, g=GRIP_CLOSE, steps=STEPS_SMOOTH)
+        time.sleep(0.5)
+        
+        # 6. Mở tay
+        print("[PLACE] Thả vật")
+        self.send_cmd(self.cur_b, self.cur_s, self.cur_e, GRIP_OPEN)
+        time.sleep(0.5) 
+        
+        # Nhấc lên lại để tránh va quẹt
+        self.move_to(PLACE_RIGHT_X, PLACE_RIGHT_Z, HOVER_HEIGHT, g=GRIP_OPEN, steps=STEPS_SMOOTH)
+
 # ===================== MAIN ==========================
-# =====================================================
-
 def main():
     cap = cv2.VideoCapture(CAMERA_ID)
     if not cap.isOpened(): raise RuntimeError("❌ Cannot open camera")
@@ -160,55 +302,53 @@ def main():
     print("[INFO] Loading YOLO...")
     model = YOLO(MODEL_PATH)
     model.to(DEVICE)
-    print(f"[INFO] YOLO on {DEVICE}")
     print("[INFO] Connecting robot...")
     robot = PickAndPlaceRobot()          
     
     H = None
     stable_count = 0
     last_pos = None
-    
-    # Biến lưu tọa độ cố định
     locked_coords = None 
 
-    print("[INFO] Press 'q' to quit | 'r' to UNLOCK coords and search again")
+    print("[INFO] Press 'q' to quit | 'r' to UNLOCK coords")
 
     while True:
-        # Nếu đã có tọa độ khóa, KHÔNG cần đọc camera để xử lý ảnh
         if locked_coords is not None:
-            # --- CHẾ ĐỘ VÒNG LẶP VĨNH VIỄN ---
             Xr, Zr = locked_coords
-            
             print("\n" + "∞"*30)
-            print(f"♻️ LOOP MODE: X={Xr:.1f} Z={Zr:.1f}")
+            print(f"🚀 THỰC HIỆN CHUỖI: X={Xr:.1f} Z={Zr:.1f}")
             print("∞"*30)
             
-            # 1. Gắp
+            # --- CHUỖI HÀNH ĐỘNG THEO YÊU CẦU ---
+            
+            # Bước 2-3-4: Đến vật -> Hạ -> Kẹp -> Nhấc
             robot.approach_and_pick(Xr, Zr, z_table=Zr + BOX_DEPTH/2)
-            robot.home()
             
-            # 2. Trả về đúng chỗ cũ & Đợi 2s (Logic trong hàm place_at)
-            robot.place_at(Xr, Zr)
-            robot.home()
+            # Bước 5-6: Quay phải -> Đặt xuống -> Mở tay
+            robot.place_to_right()
+            
+            # Bước 7: Về vị trí init (Home)
+            robot.home(GRIP_OPEN)
+            
+            print("✅ Hoàn thành chuỗi. Chờ lệnh reset 'r'...")
+            
+            time.sleep(3)
+            locked_coords = None
+            print("[RESET] Sẵn sàng gắp vật mới.")
+            # Chờ người dùng bấm r để gắp vật tiếp theo
+            # while True:
+            #     k = cv2.waitKey(10) & 0xFF
+            #     if k == ord('q'): 
+            #         cap.release()
+            #         cv2.destroyAllWindows()
+            #         robot.close()
+            #         return
+            #     if k == ord('r'): 
+            #         locked_coords = None
+            #         print("[RESET] Sẵn sàng gắp vật mới.")
+            #         break
+            # continue 
 
-            # [MỚI] 3. MỞ BẢNG MÔ PHỎNG (Sẽ dừng robot cho đến khi bạn tắt bảng)
-            print(">>> Đang mở bảng mô phỏng... (Tắt bảng để robot chạy tiếp)")
-            visualize_once(Xr, Zr)
-            
-            # Kiểm tra xem người dùng có muốn thoát/reset trong lúc robot chạy không
-            # (Lưu ý: Camera sẽ bị đứng hình trong lúc robot chạy vì code này đơn luồng)
-            k = cv2.waitKey(100) & 0xFF
-            if k == ord('q'): break
-            if k == ord('r'): 
-                locked_coords = None
-                print("[RESET] Đã xóa tọa độ cũ. Quét tìm vật mới...")
-                robot.home()
-            
-            continue # Quay lại đầu vòng lặp while ngay lập tức
-
-        # =================================================================
-        # CHỈ CHẠY PHẦN DƯỚI NÀY KHI CHƯA CÓ TỌA ĐỘ (Cần tìm vật)
-        # =================================================================
         ret, frame = cap.read()
         if not ret: break
 
@@ -258,29 +398,17 @@ def main():
                                     (x1, y1-10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0,255,255), 2)
 
                         if stable_count >= STABLE_FRAMES:
-                            # --- CHỐT TỌA ĐỘ VÀO BIẾN KHÓA ---
                             locked_coords = (Xr, Zr)
-                            
-                            # Chụp ảnh 1 lần duy nhất
-                            try:
-                                cv2.imwrite(f"snapshot_{time.strftime('%H%M%S')}.jpg", frame)
-                            except: pass
-
-                            print("\n" + "="*60)
-                            print(f"✅ ĐÃ KHÓA TỌA ĐỘ: X={Xr:.1f} Z={Zr:.1f}")
-                            print("➡️ CHUYỂN SANG CHẾ ĐỘ VÒNG LẶP (LOOP MODE)")
-                            print("="*60)
-                            
-                            # Không set has_picked = True nữa, mà dùng locked_coords để điều hướng
+                            # 2. Nhận diện tọa độ vật phẩm (đã xong, chuyển sang loop xử lý)
+                            print(f"\n✅ LOCKED: X={Xr:.1f} Z={Zr:.1f}")
 
         cv2.imshow("Vision Pipeline", frame)
         key = cv2.waitKey(1) & 0xFF
         if key == ord('q'): break
-        if key == ord('r'): # Reset thủ công nếu muốn
+        if key == ord('r'): 
             stable_count = 0
             last_pos = None
             locked_coords = None
-            print("[RESET] Manual reset.")
 
     cap.release()
     cv2.destroyAllWindows()
