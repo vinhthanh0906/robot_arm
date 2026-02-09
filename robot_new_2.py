@@ -2,9 +2,6 @@ import serial
 import time
 import math
 
-# =============================================================================
-# 1. CẤU HÌNH MASTER (ĐỒNG BỘ TUYỆT ĐỐI VỚI ARDUINO & SIMULATOR)
-# =============================================================================
 L1 = 11.0           # Chiều dài bắp tay (cm)
 L2_TOTAL = 17.0     # Chiều dài cẳng tay (cm)
 BASE_HEIGHT = 10.0   # Độ cao vai (cm)
@@ -29,9 +26,9 @@ class RobotArm:
         try:
             self.ser = serial.Serial(port, baudrate, timeout=1)
             time.sleep(2) 
-            print(f"[ROBOT] ✅ Đã kết nối {port}")
+            print(f"[ROBOT] Đã kết nối {port}")
         except Exception:
-            print(f"[ROBOT] ⚠️ Chế độ mô phỏng (Không có Serial)")
+            print(f"[ROBOT] Chế độ mô phỏng (Không có Serial)")
 
     def send_cmd(self, b_srv, s_srv, e_srv, g):
         """
